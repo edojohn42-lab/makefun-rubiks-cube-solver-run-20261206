@@ -115,6 +115,13 @@ function permOf(p: ArrayLike<number>, n: number): number {
   }
   return v;
 }
+function permOf4(a: number, b: number, c: number, d: number): number {
+  // Lehmer code of the permutation (a,b,c,d) of 0..3.
+  const c0 = (b < a ? 1 : 0) + (c < a ? 1 : 0) + (d < a ? 1 : 0);
+  const c1 = (c < b ? 1 : 0) + (d < b ? 1 : 0);
+  const c2 = d < c ? 1 : 0;
+  return c0 * 6 + c1 * 2 + c2;
+}
 function slicePermOf(ep: Int8Array): number {
   const v = [ep[8] - 8, ep[9] - 8, ep[10] - 8, ep[11] - 8];
   return permOf(v, 4);
@@ -385,6 +392,20 @@ function allowed(m: number, prevFace: number): boolean {
   return true;
 }
 
+// Allowed-move lists per previous face (index prevFace+1), ascending order —
+// exactly the moves allowed() accepts, without per-move checks in hot loops.
+const MOVES_AFTER: Int8Array[] = [];
+const P2_AFTER: Int8Array[] = [];
+const FACE_OF = new Int8Array(18);
+for (let m = 0; m < 18; m++) FACE_OF[m] = (m / 3) | 0;
+for (let pf = -1; pf < 6; pf++) {
+  const l1: number[] = [], l2: number[] = [];
+  for (let m = 0; m < 18; m++) if (allowed(m, pf)) l1.push(m);
+  for (const m of P2MOVES) if (allowed(m, pf)) l2.push(m);
+  MOVES_AFTER.push(Int8Array.from(l1));
+  P2_AFTER.push(Int8Array.from(l2));
+}
+
 let path1: number[] = [];
 let path2: number[] = [];
 let bestPath: number[] | null = null;
@@ -403,21 +424,27 @@ function lb1(twist: number, flip: number, slice: number): number {
 
 // Reconstruct the full cubie state after path1 and run phase 2 on it.
 // On success, records the combined solution if it beats the incumbent.
+// Scratch buffers for the endpoint replay (no per-call allocation: this
+// runs hundreds of thousands of times per set).
+const rpCpA = new Int8Array(8), rpCpB = new Int8Array(8);
+const rpEpA = new Int8Array(12), rpEpB = new Int8Array(12);
+
 function tryPhase2(cap: number, prevFace: number): boolean {
   if (cap < 0) return false;
-  let cp = Int8Array.from(rootCp);
-  let ep = Int8Array.from(rootEp);
+  let cp = rpCpA, ep = rpEpA, ncp = rpCpB, nep = rpEpB;
+  cp.set(rootCp); ep.set(rootEp);
   for (let i = 0; i < path1.length; i++) {
     const m = path1[i];
-    const ncp = new Int8Array(8), nep = new Int8Array(12);
-    for (let j = 0; j < 8; j++) ncp[j] = cp[MCP[m][j]];
-    for (let j = 0; j < 12; j++) nep[j] = ep[MEP[m][j]];
-    cp = ncp; ep = nep;
+    const bcp = MCP[m], bep = MEP[m];
+    for (let j = 0; j < 8; j++) ncp[j] = cp[bcp[j]];
+    for (let j = 0; j < 12; j++) nep[j] = ep[bep[j]];
+    const tcp = cp; cp = ncp; ncp = tcp;
+    const tep = ep; ep = nep; nep = tep;
   }
   // Phase-2 coordinates (valid because path1 ends in G1).
   const corn = permOf(cp, 8);
   const udep = permOf(ep, 8);
-  const sp = slicePermOf(ep);
+  const sp = permOf4(ep[8] - 8, ep[9] - 8, ep[10] - 8, ep[11] - 8);
   // Inside the distance ball the phase-2 distance is exact: finish greedily
   // by descending the ball (each step picks a move that lowers the exact
   // distance by one), no search needed.
@@ -494,13 +521,12 @@ function dfs2(corn: number, udep: number, sp: number, depth: number, limit: numb
       return true;
     }
   }
-  for (let i = 0; i < P2MOVES.length; i++) {
-    const m = P2MOVES[i];
-    if (depth === 0) {
-      if (p2RootFace >= 0 && faceOf(m) === p2RootFace) continue;
-    } else if (!allowed(m, prevFace)) continue;
+  const moves2 = depth === 0 ? P2MOVES : P2_AFTER[prevFace + 1];
+  for (let i = 0; i < moves2.length; i++) {
+    const m = moves2[i];
+    if (depth === 0 && p2RootFace >= 0 && FACE_OF[m] === p2RootFace) continue;
     path2.push(m);
-    if (dfs2(cornMove[corn * 18 + m], edgeMove[udep * 18 + m], sPermMove[sp * 18 + m], depth + 1, limit, (m / 3) | 0)) return true;
+    if (dfs2(cornMove[corn * 18 + m], edgeMove[udep * 18 + m], sPermMove[sp * 18 + m], depth + 1, limit, FACE_OF[m])) return true;
     path2.pop();
     if (aborted || p2Aborted) return false;
   }
@@ -517,13 +543,14 @@ function dfs1First(depth: number, d1: number, cap2: number, prevFace: number): b
   }
   if (depth + lb1(wTwist, wFlip, wSlice) > d1) return false;
   const st = wTwist, sf = wFlip, ss = wSlice;
-  for (let m = 0; m < 18; m++) {
-    if (!allowed(m, prevFace)) continue;
+  const moves = MOVES_AFTER[prevFace + 1];
+  for (let i = 0; i < moves.length; i++) {
+    const m = moves[i];
     wTwist = twistMove[st * 18 + m];
     wFlip = flipMove[sf * 18 + m];
     wSlice = sliceMove[ss * 18 + m];
     path1.push(m);
-    if (dfs1First(depth + 1, d1, cap2, (m / 3) | 0)) return true;
+    if (dfs1First(depth + 1, d1, cap2, FACE_OF[m])) return true;
     path1.pop();
     if (aborted) return false;
   }
@@ -544,13 +571,14 @@ function dfs1Enum(depth: number, d1: number, prevFace: number): void {
   }
   if (depth + lb1(wTwist, wFlip, wSlice) > d1) return;
   const st = wTwist, sf = wFlip, ss = wSlice;
-  for (let m = 0; m < 18; m++) {
-    if (!allowed(m, prevFace)) continue;
+  const moves = MOVES_AFTER[prevFace + 1];
+  for (let i = 0; i < moves.length; i++) {
+    const m = moves[i];
     wTwist = twistMove[st * 18 + m];
     wFlip = flipMove[sf * 18 + m];
     wSlice = sliceMove[ss * 18 + m];
     path1.push(m);
-    dfs1Enum(depth + 1, d1, (m / 3) | 0);
+    dfs1Enum(depth + 1, d1, FACE_OF[m]);
     path1.pop();
     if (aborted) { wTwist = st; wFlip = sf; wSlice = ss; return; }
   }
@@ -650,31 +678,63 @@ function stageC(c: Cubie, incumbent: number[], quota: number): number[] {
   return bestPath;
 }
 
+// Inverse of a cubie state: solving the inverse cube and inverting the
+// move sequence back gives a solution of the original with the same length,
+// but its two-phase decompositions differ — extra search diversity.
+function inverseCubie(c: Cubie): Cubie {
+  const cp = new Int8Array(8), co = new Int8Array(8), ep = new Int8Array(12), eo = new Int8Array(12);
+  for (let i = 0; i < 8; i++) { cp[c.cp[i]] = i; co[c.cp[i]] = (3 - c.co[i]) % 3; }
+  for (let i = 0; i < 12; i++) { ep[c.ep[i]] = i; eo[c.ep[i]] = c.eo[i]; }
+  return { cp, co, ep, eo };
+}
+function invertSeq(p: number[]): number[] {
+  const out = new Array(p.length);
+  for (let i = 0; i < p.length; i++) {
+    const m = p[p.length - 1 - i];
+    out[i] = ((m / 3) | 0) * 3 + (m % 3 === 1 ? 1 : 2 - (m % 3));
+  }
+  return out;
+}
+
 function solveCube(facelets: string, stageBQuota: number): number[] | null {
-  let bestOverall: number[] | null = null;
-  let bestC: Cubie | null = null;
-  let bestFramePath: number[] | null = null;
-  let bestFaceMap: number[] | null = null;
+  // Frames: the three rotations, then the inverses of the same rotations.
+  // Each frame maps its local solution path back to original-cube moves.
+  const frames: { c: Cubie; pool: number; map: (p: number[]) => number[] }[] = [];
   for (let a = 0; a < AXES.length; a++) {
     const ax = AXES[a];
     const s = ax.perm ? ax.perm.map((srcIdx) => facelets[srcIdx]).join('') : facelets;
     const c = fromFacelets(s);
-    // Adaptive allocation: once an axis has produced a good incumbent, the
-    // remaining axes only get a shallow pass (their deep trees rarely beat a
-    // good incumbent); the saved budget flows to stage C on the best frame.
+    const fm = ax.faceMap;
+    frames.push({ c, pool: AXIS_POOLS[a], map: (p) => p.map((m) => fm[faceOf(m)] * 3 + (m % 3)) });
+  }
+  for (let a = 0; a < AXES.length; a++) {
+    const ax = AXES[a];
+    const fm = ax.faceMap;
+    const ci = inverseCubie(frames[a].c);
+    frames.push({ c: ci, pool: 3_000_000, map: (p) => invertSeq(p).map((m) => fm[faceOf(m)] * 3 + (m % 3)) });
+  }
+  let bestOverall: number[] | null = null;
+  let bestC: Cubie | null = null;
+  let bestFramePath: number[] | null = null;
+  let bestMap: ((p: number[]) => number[]) | null = null;
+  for (let a = 0; a < frames.length; a++) {
+    const fr = frames[a];
+    // Adaptive allocation: once a frame has produced a good incumbent, the
+    // remaining frames only get a shallow pass (their deep trees rarely beat
+    // a good incumbent); the saved budget flows to stage C on the best frame.
     const deep = a === 0 || !bestOverall || bestOverall.length > 20;
-    const p = stageA(c, deep ? AXIS_POOLS[a] : 1_200_000, bestOverall ? bestOverall.length : Infinity, deep ? 12 : 11);
+    const p = stageA(fr.c, deep ? fr.pool : 1_200_000, bestOverall ? bestOverall.length : Infinity, deep ? 12 : 11);
     if (p && (!bestOverall || p.length < bestOverall.length)) {
-      bestOverall = p.map((m) => ax.faceMap[faceOf(m)] * 3 + (m % 3));
-      bestC = c;
+      bestOverall = fr.map(p);
+      bestC = fr.c;
       bestFramePath = p;
-      bestFaceMap = ax.faceMap;
+      bestMap = fr.map;
     }
   }
-  if (bestC && bestFramePath && bestFaceMap) {
+  if (bestC && bestFramePath && bestMap) {
     const p2 = stageC(bestC, bestFramePath, stageBQuota);
     if (p2.length < bestFramePath.length) {
-      bestOverall = p2.map((m) => bestFaceMap[faceOf(m)] * 3 + (m % 3));
+      bestOverall = bestMap(p2);
     }
   }
   return bestOverall;
